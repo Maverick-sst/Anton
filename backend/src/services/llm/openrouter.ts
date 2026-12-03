@@ -1,14 +1,14 @@
-import OpenAI from "openai"
+import { OpenRouter } from "@openrouter/sdk"
 
-const DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-
-let client: OpenAI | null = null
+let client: OpenRouter | null = null
 
 export const getOpenRouterClient = () => {
   if (!client) {
-    client = new OpenAI({
+    client = new OpenRouter({
       apiKey: process.env.OPENAI_API_KEY!,
-      baseURL: process.env.OPENROUTER_BASE_URL ?? DEFAULT_OPENROUTER_BASE_URL,
+      httpReferer: process.env.OPENROUTER_SITE_URL ?? "https://github.com/Maverick-sst/anton",
+      appTitle: process.env.OPENROUTER_APP_NAME ?? "Anton",
+      serverURL: process.env.OPENROUTER_BASE_URL,
     })
   }
 

@@ -1,5 +1,5 @@
 import type { Request, Response } from "express"
-import type { ChatCompletionMessageParam } from "openai/resources/chat/completions"
+import type { ChatMessages } from "@openrouter/sdk/models"
 import { prisma } from "../lib/prisma"
 import { retrieveChunks } from "../services/rag/retrieval"
 import { buildPrompt } from "../services/rag/promptBuilder"
@@ -55,12 +55,11 @@ export const handleChat = async (req: Request, res: Response) => {
   })
 
   // step 6 → build messages and open model fallback stream
-  const messages: ChatCompletionMessageParam[] = [
+  const messages: ChatMessages[] = [
     { role: "system", content: result.systemPrompt },
-    ...history.map((m): ChatCompletionMessageParam => ({
-      role: m.role === "USER" ? "user" : "assistant",
-      content: m.content ?? "",
-    })),
+    ...history.map((m): ChatMessages => m.role === "USER"
+      ? { role: "user", content: m.content ?? "" }
+      : { role: "assistant", content: m.content ?? "" }),
     {
       role: "user",
       content: `Context:\n${result.context}\n\nQuestion: ${message}`,
