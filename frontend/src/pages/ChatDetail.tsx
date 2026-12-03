@@ -23,6 +23,8 @@ type Citation = {
   content: string
 }
 
+class StreamError extends Error {}
+
 export default function ChatDetail() {
   const { id: chatId } = useParams<{ id: string }>()
   const { getToken } = useAuth()
@@ -30,6 +32,7 @@ export default function ChatDetail() {
   const [file, setFile] = useState<{ id: string; path: string; name: string; embeddingStatus: string } | null>(null)
   const [messages, setMessages] = useState<Message[]>([])
   const [streamingContent, setStreamingContent] = useState("")
+  const [isSending, setIsSending] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [collapsed, setCollapsed] = useState(() => window.innerWidth <= 768)
@@ -85,56 +88,103 @@ export default function ChatDetail() {
   }
 
   const handleSend = async (content: string) => {
+    if (isSending) return
+
     setCitations([]);
     setActivePage(1);
     if (!chatId || !file?.id) return
 
-    // Optimistic UI update
+    setIsSending(true)
     const userMsg: Message = { role: "USER", content }
     setMessages(prev => [...prev, userMsg])
     setStreamingContent("")
+
+    let assistantMsg = ""
+
+    const finalize = (text: string) => {
+      setMessages(prev => [...prev, { role: "ASSISTANT", content: text }])
+      setStreamingContent("")
+      setIsSending(false)
+    }
+
+    const handlePayload = (payload: string) => {
+      if (!payload || payload === "[DONE]") return
+
+      const data = JSON.parse(payload)
+
+      if (data.error) {
+        throw new StreamError(typeof data.error === "string" ? data.error : "Response failed")
+      }
+
+      if (data.citations) {
+        setCitations(data.citations)
+        if (data.citations[0]?.pageNumber) {
+          setActivePage(data.citations[0].pageNumber)
+        }
+      }
+
+      if (typeof data.answer === "string" && !assistantMsg) {
+        assistantMsg = data.answer
+        setStreamingContent(assistantMsg)
+      }
+
+      if (data.token) {
+        assistantMsg += data.token
+        setStreamingContent(assistantMsg)
+      }
+    }
+
+    const parseEvent = (event: string) => {
+      const payload = event
+        .split("\n")
+        .filter(line => line.startsWith("data:"))
+        .map(line => line.slice(5).trimStart())
+        .join("\n")
+
+      if (payload) handlePayload(payload)
+    }
 
     try {
       const res = await sendMessage(getToken, content, chatId, file.id)
       if (!res.body) throw new Error("No response body")
 
+      const contentType = res.headers.get("content-type") ?? ""
+      if (contentType.includes("application/json")) {
+        const data = await res.json()
+        finalize(data.answer ?? data.error ?? "Something went wrong.")
+        return
+      }
+
       const reader = res.body.getReader()
       const decoder = new TextDecoder()
-      let assistantMsg = ""
+      let buffer = ""
 
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
 
-        const text = decoder.decode(value)
-        const lines = text.split("\n\n").filter(Boolean)
+        buffer += decoder.decode(value, { stream: true })
+        const events = buffer.split("\n\n")
+        buffer = events.pop() ?? ""
 
-        for (const line of lines) {
+        for (const event of events) {
           try {
-            const data = JSON.parse(line.replace("data: ", ""))
-            if (data.citations) {
-              setCitations(data.citations)
-              if (data.citations[0]?.pageNumber) {
-                setActivePage(data.citations[0].pageNumber)
-              }
-            }
-            if (data.token) {
-              assistantMsg += data.token
-              setStreamingContent(assistantMsg)
-            }
-          } catch {
-            // Ignore parse errors on partial streams
+            parseEvent(event)
+          } catch (err) {
+            if (err instanceof StreamError) throw err
+            console.warn("Skipping malformed stream event", err)
           }
         }
       }
 
-      // Finalize message
-      setMessages(prev => [...prev, { role: "ASSISTANT", content: assistantMsg }])
-      setStreamingContent("")
+      buffer += decoder.decode()
+      if (buffer.trim()) parseEvent(buffer)
 
+      finalize(assistantMsg.trim() ? assistantMsg : "I couldn't generate a response. Please try again.")
     } catch (err) {
       console.error("Failed to send message", err)
-      // Remove optimistic message on error or show error indicator
+      const message = err instanceof Error ? err.message : "Failed to send message"
+      finalize(assistantMsg.trim() ? `${assistantMsg}\n\n${message}` : message)
     }
   }
 
@@ -174,7 +224,7 @@ export default function ChatDetail() {
             </div>
             <div className="chat-panel chat-panel-messages">
               <MessageList messages={messages} streamingContent={streamingContent} />
-              <ChatInput onSend={handleSend} disabled={!!streamingContent} />
+              <ChatInput onSend={handleSend} disabled={isSending || !!streamingContent} />
             </div>
           </div>
         )}
