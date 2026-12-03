@@ -27,15 +27,27 @@ const fitToSchemaDimension = (vector: number[]) => {
 }
 
 const embed = async (inputs: string[]) => {
-  const response = await getOpenRouterClient().embeddings.create({
-    model: EMBEDDING_MODEL,
-    input: inputs,
+  const response = await getOpenRouterClient().embeddings.generate({
+    requestBody: {
+      model: EMBEDDING_MODEL,
+      input: inputs,
+    },
   })
+
+  if (typeof response === "string") {
+    throw new Error(`Unexpected embeddings response: ${response}`)
+  }
 
   return response.data
     .slice()
-    .sort((a, b) => a.index - b.index)
-    .map(item => fitToSchemaDimension(item.embedding))
+    .sort((a, b) => (a.index ?? 0) - (b.index ?? 0))
+    .map(item => {
+      if (typeof item.embedding === "string") {
+        throw new Error("Expected float embeddings, received base64")
+      }
+
+      return fitToSchemaDimension(item.embedding)
+    })
 }
 
 export const embedQuery = async (text: string) => {
