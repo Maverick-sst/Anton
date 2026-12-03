@@ -3,67 +3,164 @@ import type { ChatMessages } from "@openrouter/sdk/models"
 import { prisma } from "../lib/prisma"
 import { retrieveChunks } from "../services/rag/retrieval"
 import { buildPrompt } from "../services/rag/promptBuilder"
-import { streamChatCompletion } from "../services/llm/chat"
+import {
+  CHAT_MODELS,
+  generateChatCompletion,
+  streamChatCompletion,
+} from "../services/llm/chat"
 import { embedQuery } from "../services/llm/embeddings"
+
+const REFUSAL_MESSAGE =
+  "I couldn't find that in the uploaded document. I can only answer questions about what you've uploaded."
+const EMPTY_RESPONSE_MESSAGE =
+  "I couldn't generate an answer from this document. Please try rephrasing your question."
+const GREETING_RESPONSE =
+  "Hi! Ask me anything about the uploaded document and I'll do my best to help."
+const MAX_MESSAGE_LENGTH = 4000
+
+type Citation = {
+  pageNumber: number
+  startChar: number
+  endChar: number
+  content: string
+}
+
+const isGreeting = (message: string) => {
+  const normalized = message
+    .trim()
+    .toLowerCase()
+    .replace(/[!.?,]+$/g, "")
+
+  return /^(hi|hello|hey|yo|thanks|thank you|good morning|good afternoon|good evening)$/.test(
+    normalized
+  )
+}
+
+const startSse = (res: Response) => {
+  res.setHeader("Content-Type", "text/event-stream")
+  res.setHeader("Cache-Control", "no-cache")
+  res.setHeader("Connection", "keep-alive")
+  res.setHeader("X-Accel-Buffering", "no")
+  res.flushHeaders?.()
+}
+
+const writeSse = (res: Response, payload: unknown) => {
+  res.write(`data: ${JSON.stringify(payload)}\n\n`)
+}
+
+const saveAssistantMessage = async (chatId: string, content: string) => {
+  await prisma.message.create({
+    data: { chatId, role: "ASSISTANT", content },
+  })
+}
+
+const sendSseAnswer = async (
+  res: Response,
+  chatId: string,
+  content: string,
+  citations: Citation[] = []
+) => {
+  startSse(res)
+  writeSse(res, { citations })
+  writeSse(res, { token: content })
+  writeSse(res, { done: true })
+  res.end()
+  await saveAssistantMessage(chatId, content)
+}
 
 export const handleChat = async (req: Request, res: Response) => {
   const user = (req as any).user
   const { message, chatId, fileId } = req.body
 
-  if (!message || !chatId || !fileId) {
+  if (
+    typeof message !== "string" ||
+    typeof chatId !== "string" ||
+    typeof fileId !== "string" ||
+    !message.trim()
+  ) {
     return res.status(400).json({ error: "message, chatId, fileId required" })
   }
 
-  // step 1 → save user message
-  await prisma.message.create({
-    data: { chatId, content: message, role: "USER" }
-  })
+  const trimmedMessage = message.trim()
+  if (trimmedMessage.length > MAX_MESSAGE_LENGTH) {
+    return res.status(400).json({ error: "Message is too long" })
+  }
 
-  // step 2 → embed question
+  if (!user?.id) {
+    return res.status(401).json({ error: "Unauthorized" })
+  }
+
+  const chat = await prisma.chat.findFirst({
+    where: { id: chatId, userId: user.id },
+    select: { id: true },
+  })
+  if (!chat) {
+    return res.status(404).json({ error: "Chat not found" })
+  }
+
+  const file = await prisma.file.findFirst({
+    where: { id: fileId, chatId },
+    select: { embeddingStatus: true },
+  })
+  if (!file) {
+    return res.status(404).json({ error: "File not found" })
+  }
+  if (file.embeddingStatus !== "EMBEDDING_SUCCESSFUL") {
+    return res.status(409).json({ error: "Document is still being processed" })
+  }
+
+  const historyRows = await prisma.message.findMany({
+    where: { chatId },
+    orderBy: { createdAt: "desc" },
+    take: 6,
+    select: { role: true, content: true },
+  })
+  const history = historyRows.reverse()
+
+  if (isGreeting(trimmedMessage)) {
+    await prisma.message.create({
+      data: { chatId, content: trimmedMessage, role: "USER" },
+    })
+    return sendSseAnswer(res, chatId, GREETING_RESPONSE)
+  }
+
   let embedding: number[]
   try {
-    embedding = await embedQuery(message)
+    embedding = await embedQuery(trimmedMessage)
   } catch (error) {
     console.error("[chat:embedQuery] error:", error)
     return res.status(502).json({ error: "Failed to generate query embedding" })
   }
 
-  // step 3 → retrieve chunks
-  const chunks = await retrieveChunks(embedding, fileId)
-
-  // step 4 → build prompt → check refusal
-  const result = buildPrompt(message, chunks, [])
-  if (!result) {
-    await prisma.message.create({
-      data: {
-        chatId,
-        role: "ASSISTANT",
-        content: "I don't have enough information in this document to answer that.",
-      }
-    })
-    return res.status(200).json({
-      answer: "I don't have enough information in this document to answer that.",
-      citations: [],
-    })
+  let chunks: Awaited<ReturnType<typeof retrieveChunks>>
+  try {
+    chunks = await retrieveChunks(embedding, fileId, trimmedMessage)
+  } catch (error) {
+    console.error("[chat:retrieveChunks] error:", error)
+    return res.status(502).json({ error: "Failed to search the document" })
   }
 
-  // step 5 → fetch conversation history
-  const history = await prisma.message.findMany({
-    where: { chatId },
-    orderBy: { createdAt: "asc" },
-    take: 6,
+  const result = buildPrompt(chunks)
+
+  await prisma.message.create({
+    data: { chatId, content: trimmedMessage, role: "USER" },
   })
 
-  // step 6 → build messages and open model fallback stream
+  if (!result) {
+    return sendSseAnswer(res, chatId, REFUSAL_MESSAGE)
+  }
+
   const messages: ChatMessages[] = [
-    { role: "system", content: result.systemPrompt },
-    ...history.map((m): ChatMessages => m.role === "USER"
-      ? { role: "user", content: m.content ?? "" }
-      : { role: "assistant", content: m.content ?? "" }),
     {
-      role: "user",
-      content: `Context:\n${result.context}\n\nQuestion: ${message}`,
+      role: "system",
+      content: `${result.systemPrompt}\n\nDocument excerpts:\n${result.context}`,
     },
+    ...history.map((m): ChatMessages =>
+      m.role === "USER"
+        ? { role: "user", content: m.content ?? "" }
+        : { role: "assistant", content: m.content ?? "" }
+    ),
+    { role: "user", content: trimmedMessage },
   ]
 
   let stream: Awaited<ReturnType<typeof streamChatCompletion>>
@@ -74,19 +171,15 @@ export const handleChat = async (req: Request, res: Response) => {
     return res.status(502).json({ error: "Failed to generate response" })
   }
 
-  // step 7 → stream LLM response
-  res.setHeader("Content-Type", "text/event-stream")
-  res.setHeader("Cache-Control", "no-cache")
-  res.setHeader("Connection", "keep-alive")
-
-  // emit citations FIRST before tokens
   const citations = result.relevant.map(c => ({
     pageNumber: c.pageNumber,
     startChar: c.startChar,
     endChar: c.endChar,
     content: c.content,
   }))
-  res.write(`data: ${JSON.stringify({ citations })}\n\n`)
+
+  startSse(res)
+  writeSse(res, { citations })
 
   let fullResponse = ""
 
@@ -95,22 +188,59 @@ export const handleChat = async (req: Request, res: Response) => {
       const token = chunk.choices[0]?.delta?.content ?? ""
       if (token) {
         fullResponse += token
-        res.write(`data: ${JSON.stringify({ token })}\n\n`)
+        writeSse(res, { token })
       }
     }
   } catch (error) {
     console.error("[chat:stream] error:", error)
-    res.write(`data: ${JSON.stringify({ error: "Response stream failed" })}\n\n`)
+    const hadPartial = fullResponse.trim().length > 0
+
+    if (!hadPartial) {
+      try {
+        fullResponse = await generateChatCompletion(
+          messages,
+          CHAT_MODELS.slice(1)
+        )
+      } catch (fallbackError) {
+        console.error("[chat:fallback] error:", fallbackError)
+      }
+    }
+
+    if (!fullResponse.trim()) {
+      fullResponse = EMPTY_RESPONSE_MESSAGE
+      writeSse(res, { token: fullResponse })
+    } else if (hadPartial) {
+      const suffix = "\n\nI hit an error while finishing that answer. Please try again."
+      fullResponse += suffix
+      writeSse(res, { token: suffix })
+    } else {
+      writeSse(res, { token: fullResponse })
+    }
+
+    writeSse(res, { done: true })
     res.end()
+    await saveAssistantMessage(chatId, fullResponse)
     return
   }
 
-  res.write(`data: ${JSON.stringify({ done: true })}\n\n`)
+  if (!fullResponse.trim()) {
+    try {
+      fullResponse = await generateChatCompletion(messages, CHAT_MODELS.slice(1))
+      writeSse(res, { token: fullResponse })
+    } catch (error) {
+      console.error("[chat:fallback] error:", error)
+    }
+  }
+
+  if (!fullResponse.trim()) {
+    fullResponse = EMPTY_RESPONSE_MESSAGE
+    writeSse(res, { token: fullResponse })
+  }
+
+  writeSse(res, { done: true })
   res.end()
 
-  await prisma.message.create({
-    data: { chatId, role: "ASSISTANT", content: fullResponse }
-  })
+  await saveAssistantMessage(chatId, fullResponse)
 }
 
 /* ── Chat CRUD ─────────────────────────────────────── */

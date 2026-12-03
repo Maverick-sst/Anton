@@ -112,6 +112,9 @@ export const sendMessage = async (
     },
     body: JSON.stringify({ message, chatId, fileId }),
   })
-  if (!res.ok) throw new Error("Failed to send message")
+  if (!res.ok) {
+    const body = await res.json().catch(() => null) as { error?: string } | null
+    throw new Error(body?.error ?? "Failed to send message")
+  }
   return res
 }
