@@ -2,9 +2,8 @@ import { inngest } from "../../lib/inngest"
 import { prisma } from "../../lib/prisma"
 import fetch from "node-fetch"
 import FormData from "form-data"
-import OpenAI from "openai"
+import { embedDocuments } from "../../services/llm/embeddings"
 
-const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY! })
 const EMBEDDING_BATCH_SIZE = 50
 const PYTHON_URL = process.env.PYTHON_SERVICE_URL!
 
@@ -74,15 +73,12 @@ export const processFile = inngest.createFunction(
     })
 
     const chunksWithEmbeddings = await step.run("embed-chunks", async () => {
-      const results: Array<{ embedding?: number[] }> = []
+      const results: number[][] = []
 
       for (let i = 0; i < chunks.length; i += EMBEDDING_BATCH_SIZE) {
         const batch = chunks.slice(i, i + EMBEDDING_BATCH_SIZE)
-        const response = await openai.embeddings.create({
-          model: "text-embedding-3-small",
-          input: batch.map(c => c.content),
-        })
-        results.push(...response.data)
+        const embeddings = await embedDocuments(batch.map(c => c.content))
+        results.push(...embeddings)
       }
 
       if (results.length !== chunks.length) {
@@ -91,7 +87,7 @@ export const processFile = inngest.createFunction(
 
       return chunks.map((chunk, i) => ({
         ...chunk,
-        embedding: results[i]?.embedding,
+        embedding: results[i],
       }))
     })
 

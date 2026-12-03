@@ -1,11 +1,10 @@
 import type { Request, Response } from "express"
-import OpenAI from "openai"
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions"
 import { prisma } from "../lib/prisma"
 import { retrieveChunks } from "../services/rag/retrieval"
 import { buildPrompt } from "../services/rag/promptBuilder"
-
-const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY! })
+import { streamChatCompletion } from "../services/llm/chat"
+import { embedQuery } from "../services/llm/embeddings"
 
 export const handleChat = async (req: Request, res: Response) => {
   const user = (req as any).user
@@ -21,12 +20,11 @@ export const handleChat = async (req: Request, res: Response) => {
   })
 
   // step 2 → embed question
-  const embeddingRes = await openai.embeddings.create({
-    model: "text-embedding-3-small",
-    input: message,
-  })
-  const embedding = embeddingRes.data[0]?.embedding
-  if (!embedding) {
+  let embedding: number[]
+  try {
+    embedding = await embedQuery(message)
+  } catch (error) {
+    console.error("[chat:embedQuery] error:", error)
     return res.status(502).json({ error: "Failed to generate query embedding" })
   }
 
@@ -56,7 +54,28 @@ export const handleChat = async (req: Request, res: Response) => {
     take: 6,
   })
 
-  // step 6 → stream LLM response
+  // step 6 → build messages and open model fallback stream
+  const messages: ChatCompletionMessageParam[] = [
+    { role: "system", content: result.systemPrompt },
+    ...history.map((m): ChatCompletionMessageParam => ({
+      role: m.role === "USER" ? "user" : "assistant",
+      content: m.content ?? "",
+    })),
+    {
+      role: "user",
+      content: `Context:\n${result.context}\n\nQuestion: ${message}`,
+    },
+  ]
+
+  let stream: Awaited<ReturnType<typeof streamChatCompletion>>
+  try {
+    stream = await streamChatCompletion(messages)
+  } catch (error) {
+    console.error("[chat:streamChatCompletion] all models failed:", error)
+    return res.status(502).json({ error: "Failed to generate response" })
+  }
+
+  // step 7 → stream LLM response
   res.setHeader("Content-Type", "text/event-stream")
   res.setHeader("Cache-Control", "no-cache")
   res.setHeader("Connection", "keep-alive")
@@ -70,32 +89,21 @@ export const handleChat = async (req: Request, res: Response) => {
   }))
   res.write(`data: ${JSON.stringify({ citations })}\n\n`)
 
-  const messages: ChatCompletionMessageParam[] = [
-    { role: "system", content: result.systemPrompt },
-    ...history.map((m): ChatCompletionMessageParam => ({
-      role: m.role === "USER" ? "user" : "assistant",
-      content: m.content ?? "",
-    })),
-    {
-      role: "user",
-      content: `Context:\n${result.context}\n\nQuestion: ${message}`,
-    },
-  ]
-
-  const stream = await openai.chat.completions.create({
-    model: "gpt-4o-mini",
-    stream: true,
-    messages,
-  })
-
   let fullResponse = ""
 
-  for await (const chunk of stream) {
-    const token = chunk.choices[0]?.delta?.content ?? ""
-    if (token) {
-      fullResponse += token
-      res.write(`data: ${JSON.stringify({ token })}\n\n`)
+  try {
+    for await (const chunk of stream) {
+      const token = chunk.choices[0]?.delta?.content ?? ""
+      if (token) {
+        fullResponse += token
+        res.write(`data: ${JSON.stringify({ token })}\n\n`)
+      }
     }
+  } catch (error) {
+    console.error("[chat:stream] error:", error)
+    res.write(`data: ${JSON.stringify({ error: "Response stream failed" })}\n\n`)
+    res.end()
+    return
   }
 
   res.write(`data: ${JSON.stringify({ done: true })}\n\n`)
