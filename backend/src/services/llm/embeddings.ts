@@ -1,6 +1,6 @@
 import { getOpenRouterClient } from "./openrouter"
 
-export const EMBEDDING_MODEL = "nvidia/nemotron-3-embed-1b:free"
+export const EMBEDDING_MODEL = "nvidia/nemotron-3.5-embed-1b:free"
 export const EMBEDDING_DIMENSIONS = 1536
 
 const QUERY_PREFIX = "query: "
